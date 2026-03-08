@@ -1,0 +1,261 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>runwayz</title>
+<style>
+  @import url('https://fonts.googleapis.com/css2?family=Courier+Prime:wght@400;700&display=swap');
+
+  *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+
+  body {
+    background: #1a1a2e;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    min-height: 100vh;
+    font-family: 'Courier Prime', 'Courier New', monospace;
+  }
+
+  h1 {
+    color: #e0e0e0;
+    font-size: 1.4rem;
+    letter-spacing: 0.3em;
+    text-transform: uppercase;
+    margin-bottom: 18px;
+    opacity: 0.7;
+  }
+
+  #game-wrapper {
+    position: relative;
+    border: 3px solid #444;
+    border-radius: 4px;
+    box-shadow: 0 0 40px rgba(0,0,0,0.6), 0 0 80px rgba(255,255,255,0.04);
+    background: #d7d7d7;
+    overflow: hidden;
+  }
+
+  canvas { display: block; }
+
+  #hint {
+    color: #888;
+    font-size: 0.8rem;
+    letter-spacing: 0.15em;
+    margin-top: 14px;
+    text-transform: uppercase;
+  }
+</style>
+</head>
+<body>
+
+<h1>Runwayz</h1>
+<div id="game-wrapper">
+  <canvas id="gameCanvas"></canvas>
+</div>
+<p id="hint">SPACE to jump &nbsp;|&nbsp; SPACE to restart</p>
+
+<script>
+// ╔══════════════════════════════════════════════════════════════════════════════╗
+// ║                        🖼️  SPRITE PATHS                                     ║
+// ║  Place your image files next to this HTML in an img/ folder.               ║
+// ╚══════════════════════════════════════════════════════════════════════════════╝
+
+const SPRITE_PATHS = {
+  dinoRun:  'https://i.imgur.com/ux3NN7Y.gif',
+  dinoJump: 'https://i.imgur.com/Aot6CAA.png',
+  dinoDead: 'https://i.imgur.com/AnNLyLD.png',
+  cactus1:  'https://i.imgur.com/2iCZ3OU.png',
+  cactus2:  'https://i.imgur.com/tg7cdP0.png',
+  cactus3:  'https://i.imgur.com/AN09Kau.png',
+};
+
+// ─── BOARD / DINO / CACTUS CONSTANTS (never change via backend) ───────────────
+const BOARD_WIDTH  = 750;
+const BOARD_HEIGHT = 250;
+
+const DINO_W  = 120;
+const DINO_H  = 120;
+const DINO_X  = 50;
+const DINO_Y  = BOARD_HEIGHT - DINO_H;
+
+const CACTUS1_W = 70;
+const CACTUS2_W = 80;
+const CACTUS3_W = 110;
+const CACTUS_H  = 100;
+const CACTUS_X  = 700;
+const CACTUS_Y  = BOARD_HEIGHT - CACTUS_H;
+
+const FPS = 60;
+
+// ─── BACKEND-CONTROLLED CONFIG (defaults used if /api/config fails) ───────────
+let VELOCITY_X         = -12;
+let GRAVITY            = 1;
+let JUMP_VELOCITY      = -17;
+let CACTUS_INTERVAL_MS = 1500;
+
+// ─── FETCH CONFIG FROM BACKEND ────────────────────────────────────────────────
+async function fetchConfig() {
+  try {
+    const res = await fetch('/api/config');
+    if (!res.ok) throw new Error('Non-200 response');
+    const cfg = await res.json();
+
+    // If you set game_active = 'false' in Supabase, the game stops for everyone
+    if (cfg.game_active === 'false') {
+      document.getElementById('hint').textContent = 'GAME IS CURRENTLY OFFLINE';
+      document.getElementById('game-wrapper').style.display = 'none';
+      return false;
+    }
+
+    // Apply backend values, fall back to defaults if a key is missing
+    VELOCITY_X         = parseFloat(cfg.velocity_x          ?? '-12');
+    GRAVITY            = parseFloat(cfg.gravity              ?? '1');
+    JUMP_VELOCITY      = parseFloat(cfg.jump_velocity        ?? '-17');
+    CACTUS_INTERVAL_MS = parseInt(cfg.cactus_interval_ms     ?? '1500', 10);
+
+    return true;
+  } catch (e) {
+    // Network error or API not available — run with defaults silently
+    console.warn('Could not reach /api/config, using default game settings.');
+    return true;
+  }
+}
+
+// ─── CANVAS SETUP ─────────────────────────────────────────────────────────────
+const canvas = document.getElementById('gameCanvas');
+canvas.width  = BOARD_WIDTH;
+canvas.height = BOARD_HEIGHT;
+const ctx = canvas.getContext('2d');
+document.getElementById('game-wrapper').style.width  = BOARD_WIDTH  + 'px';
+document.getElementById('game-wrapper').style.height = BOARD_HEIGHT + 'px';
+
+// ─── SPRITE LOADER ─────────────────────────────────────────────────────────────
+const sprites = {};
+
+function loadSprites() {
+  return Promise.all(
+    Object.entries(SPRITE_PATHS).map(([key, src]) =>
+      new Promise((resolve, reject) => {
+        const img  = new Image();
+        img.onload = () => { sprites[key] = img; resolve(); };
+        img.onerror = () => reject(new Error(`Failed to load sprite: ${src}`));
+        img.src = src;
+      })
+    )
+  );
+}
+
+// ─── GAME STATE ───────────────────────────────────────────────────────────────
+let dinosaur, cactusArray, velocityY, gameOver, score, dinoState;
+
+function initGame() {
+  dinosaur    = { x: DINO_X, y: DINO_Y, width: DINO_W, height: DINO_H };
+  cactusArray = [];
+  velocityY   = 0;
+  gameOver    = false;
+  score       = 0;
+  dinoState   = 'run';
+}
+
+// ─── CACTUS PLACEMENT ─────────────────────────────────────────────────────────
+function placeCactus() {
+  if (gameOver) return;
+  const r = Math.random();
+  if      (r > 0.90) cactusArray.push({ x: CACTUS_X, y: CACTUS_Y, width: CACTUS3_W, height: CACTUS_H, variant: 3 });
+  else if (r > 0.70) cactusArray.push({ x: CACTUS_X, y: CACTUS_Y, width: CACTUS2_W, height: CACTUS_H, variant: 2 });
+  else if (r > 0.50) cactusArray.push({ x: CACTUS_X, y: CACTUS_Y, width: CACTUS1_W, height: CACTUS_H, variant: 1 });
+  if (cactusArray.length > 10) cactusArray.shift();
+}
+
+// ─── COLLISION ────────────────────────────────────────────────────────────────
+function collision(a, b) {
+  const i = 10;
+  return (a.x+i) < (b.x+b.width-i) && (a.x+a.width-i) > (b.x+i) &&
+         (a.y+i) < (b.y+b.height-i) && (a.y+a.height-i) > (b.y+i);
+}
+
+// ─── MOVE (uses live GRAVITY / VELOCITY_X values from backend) ────────────────
+function move() {
+  velocityY  += GRAVITY;
+  dinosaur.y += velocityY;
+  if (dinosaur.y > DINO_Y) {
+    dinosaur.y = DINO_Y; velocityY = 0;
+    if (!gameOver) dinoState = 'run';
+  }
+  for (const c of cactusArray) {
+    c.x += VELOCITY_X;
+    if (collision(dinosaur, c)) { gameOver = true; dinoState = 'dead'; }
+  }
+  if (!gameOver) score++;
+}
+
+// ─── DRAW ──────────────────────────────────────────────────────────────────────
+function draw() {
+  ctx.fillStyle = '#d7d7d7';
+  ctx.fillRect(0, 0, BOARD_WIDTH, BOARD_HEIGHT);
+
+  ctx.fillStyle = '#aaa';
+  ctx.fillRect(0, BOARD_HEIGHT - 4, BOARD_WIDTH, 4);
+
+  const cactusImgs = [null, sprites.cactus1, sprites.cactus2, sprites.cactus3];
+  for (const c of cactusArray)
+    ctx.drawImage(cactusImgs[c.variant], Math.round(c.x), Math.round(c.y), c.width, c.height);
+
+  const dinoImg = { run: sprites.dinoRun, jump: sprites.dinoJump, dead: sprites.dinoDead }[dinoState];
+  ctx.drawImage(dinoImg, Math.round(dinosaur.x), Math.round(dinosaur.y), DINO_W, DINO_H);
+
+  ctx.fillStyle = '#222';
+  ctx.font = 'bold 28px "Courier Prime","Courier New",monospace';
+  if (gameOver) {
+    ctx.fillText('Game Over: ' + score, 10, 35);
+    ctx.font = '18px "Courier Prime","Courier New",monospace';
+    ctx.fillStyle = '#555';
+    ctx.fillText('Press SPACE to restart', BOARD_WIDTH / 2 - 115, BOARD_HEIGHT / 2 + 10);
+  } else {
+    ctx.fillText(score, 10, 35);
+  }
+}
+
+// ─── GAME LOOP ─────────────────────────────────────────────────────────────────
+let gameLoopId, cactusTimerId;
+
+function startLoop() {
+  if (gameLoopId) cancelAnimationFrame(gameLoopId);
+  let lastTime = 0;
+  const interval = 1000 / FPS;
+  function loop(ts) {
+    if (gameOver) { draw(); return; }
+    if (ts - lastTime >= interval) { lastTime = ts; move(); draw(); }
+    gameLoopId = requestAnimationFrame(loop);
+  }
+  gameLoopId = requestAnimationFrame(loop);
+}
+
+function startCactusTimer() {
+  if (cactusTimerId) clearInterval(cactusTimerId);
+  cactusTimerId = setInterval(placeCactus, CACTUS_INTERVAL_MS);
+}
+
+// ─── INPUT ────────────────────────────────────────────────────────────────────
+function handleInput() {
+  if (dinosaur.y === DINO_Y && !gameOver) { velocityY = JUMP_VELOCITY; dinoState = 'jump'; }
+  if (gameOver) { initGame(); startLoop(); startCactusTimer(); }
+}
+
+document.addEventListener('keydown', (e) => {
+  if (e.code === 'Space' || e.key === ' ' || e.code === 'ArrowUp') { e.preventDefault(); handleInput(); }
+});
+canvas.addEventListener('touchstart', (e) => { e.preventDefault(); handleInput(); }, { passive: false });
+
+// ─── INIT — fetch config first, then start ────────────────────────────────────
+fetchConfig().then(active => {
+  if (!active) return; // game_active = false in Supabase
+  loadSprites()
+    .then(() => { initGame(); startLoop(); startCactusTimer(); })
+    .catch((err) => { console.error(err); alert('Missing sprite: ' + err.message); });
+});
+</script>
+</body>
+</html>
